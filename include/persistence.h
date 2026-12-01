@@ -1,34 +1,31 @@
 /*
  * persistence.h
- * Saving the database to a file and loading it back (Module 3).
+ * Saving the database to a binary file and loading it back (Module III).
  *
- * File format (text header + length-prefixed records):
- *
- *     MINIREDIS 1\n
- *     <key length> <value length> <expires_at>\n
- *     <key bytes>\n
- *     <value bytes>\n
- *     ... one record per key ...
- *
- * Storing the lengths first means keys and values may contain spaces
- * or newlines without breaking the file.
+ * File layout:
+ *     FileHeader              (tag "MREDIS1" + number of records)
+ *     SavedEntry  x count     (one fixed-size struct per key)
+ * Same idea as the fwrite/fread "Book" example in the Module III notes.
  */
 #ifndef PERSISTENCE_H
 #define PERSISTENCE_H
 
-#include <stddef.h>
 #include "hashtable.h"
-#include "status.h"
 
-#define PERSISTENCE_HEADER "MINIREDIS 1\n"
+#define FILE_TAG "MREDIS1"
 
-/* Writes every live key to path. Safe to call from several threads. */
-Status persistence_save(HashTable *table, const char *path);
+typedef struct {
+    char tag[8];
+    int count;
+} FileHeader;
 
-/*
- * Loads keys from path into table. A missing file is NOT an error
- * (first start of the server): it returns STATUS_OK with 0 keys.
- */
-Status persistence_load(HashTable *table, const char *path, size_t *out_loaded);
+typedef struct {
+    char key[MAX_KEY_LEN + 1];
+    char value[MAX_VALUE_LEN + 1];
+    long long expires_at;
+} SavedEntry;
 
-#endif /* PERSISTENCE_H */
+Status save_database(HashTable *table, const char *filename);
+Status load_database(HashTable *table, const char *filename, int *loaded);
+
+#endif

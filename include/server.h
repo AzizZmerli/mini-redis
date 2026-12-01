@@ -1,25 +1,17 @@
 /*
  * server.h
- * The TCP server: accepts clients and gives each one its own thread
- * (Module 5 + Module 6).
+ * The TCP server (Module VI) that hands each client to the thread pool (Module V).
  */
 #ifndef SERVER_H
 #define SERVER_H
 
 #include "commands.h"
+#include "thread_pool.h"
 
-typedef struct {
-    const char *host;    /* IP address to listen on, e.g. "127.0.0.1" */
-    int port;            /* TCP port, e.g. 6379                        */
-} ServerConfig;
+/* Runs until a client sends SHUTDOWN. Returns 0 if ok, -1 on error. */
+int run_server(Database *db, int port, ThreadPool *pool);
 
-/*
- * Starts listening and serves clients until Ctrl+C (SIGINT/SIGTERM).
- * Returns 0 after a clean shutdown, -1 if the server could not start.
- */
-int server_run(Database *db, const ServerConfig *config);
+/* Prints one line of the server log (safe to call from any thread). */
+void log_line(const char *text);
 
-/* Number of clients connected right now. */
-int server_active_clients(void);
-
-#endif /* SERVER_H */
+#endif

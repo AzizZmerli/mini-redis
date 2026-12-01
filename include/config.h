@@ -1,46 +1,39 @@
 /*
  * config.h
- * Global constants and logging macros for Mini-Redis.
- *
- * Everything that is a "magic number" lives here so we only
- * have to change it in one place (preprocessor, Module 3).
+ * All the constants of the project in one place.
+ * If we want to change a limit, we only change it here.
  */
 #ifndef CONFIG_H
 #define CONFIG_H
 
-#include <stdio.h>
+/* Server */
+#define SERVER_PORT     6379         /* same port as the real Redis */
+#define SAVE_FILE       "dump.mrdb"  /* file used by SAVE and SHUTDOWN */
+#define MAXPENDING      16           /* connections waiting in listen() */
 
-/* ---------- Server settings ---------- */
-#define DEFAULT_PORT        6379          /* same port as the real Redis   */
-#define DEFAULT_SAVE_FILE   "dump.mrdb"   /* where SAVE writes the data    */
-#define LISTEN_BACKLOG      16            /* pending connections queue     */
-#define MAX_CLIENTS         64            /* max clients at the same time  */
+/* Thread pool (Module V) */
+#define POOL_SIZE       16           /* worker threads = clients served at the same time */
+#define QUEUE_SIZE      32           /* clients waiting for a free worker */
 
-/* ---------- Protocol limits (input sanitizing) ---------- */
-#define READ_BUFFER_SIZE    4096          /* bytes read per recv() call    */
-#define MAX_REQUEST_SIZE    (1024 * 1024) /* 1 MB max for one request      */
-#define MAX_ARGS            64            /* max words in one command      */
-#define MAX_ARG_LENGTH      (512 * 1024)  /* 512 KB max for one key/value  */
+/* Limits, so a client can't send us anything too big */
+#define MAX_ARGS        8            /* words in one command */
+#define MAX_KEY_LEN     64           /* characters in a key */
+#define MAX_VALUE_LEN   512          /* characters in a value */
+#define MAX_KEYS_REPLY  100          /* keys returned by KEYS */
+#define MAX_NUMBER      999999999999999999LL  /* biggest value for INCR */
 
-/* ---------- Hash table settings ---------- */
-#define INITIAL_CAPACITY    16            /* must be a power of two        */
-#define MAX_LOAD_FACTOR     0.75          /* grow when entries/buckets > it */
+/* Buffers */
+#define INPUT_SIZE      8192         /* bytes we keep from one client */
+#define REPLY_SIZE      8192         /* bytes of one reply */
 
-/* ---------- Logging macros ----------
- * LOG_INFO and LOG_ERROR always print.
- * LOG_DEBUG only exists when we compile with -DDEBUG
- * (conditional compilation, Module 3). In a normal build
- * it becomes an empty statement and costs nothing.
- */
-/* flockfile() keeps the 3 fprintf calls together, so lines printed by
- * different client threads at the same moment do not get mixed up. */
-#define LOG_INFO(...)  do { flockfile(stdout); fprintf(stdout, "[INFO]  "); fprintf(stdout, __VA_ARGS__); fprintf(stdout, "\n"); fflush(stdout); funlockfile(stdout); } while (0)
-#define LOG_ERROR(...) do { flockfile(stderr); fprintf(stderr, "[ERROR] "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); funlockfile(stderr); } while (0)
+/* Hash table: must be a power of two, because we use & instead of % */
+#define NUM_BUCKETS     1024
 
+/* Debug messages only exist when we compile with -DDEBUG (Module III) */
 #ifdef DEBUG
-#define LOG_DEBUG(...) do { flockfile(stderr); fprintf(stderr, "[DEBUG] %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); funlockfile(stderr); } while (0)
+#define DEBUG_PRINT(msg) printf("[debug] %s:%d: %s\n", __FILE__, __LINE__, msg)
 #else
-#define LOG_DEBUG(...) do { } while (0)
+#define DEBUG_PRINT(msg)
 #endif
 
-#endif /* CONFIG_H */
+#endif

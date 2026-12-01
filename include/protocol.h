@@ -1,69 +1,46 @@
 /*
  * protocol.h
- * Reading requests and writing replies in RESP, the text protocol
- * used by Redis ("REdis Serialization Protocol").
+ * Reading requests and writing replies in RESP, the text format Redis uses.
  *
- * A request from redis-cli for "SET name Aziz" looks like this:
- *
- *     *3\r\n          <- array with 3 elements
- *     $3\r\nSET\r\n   <- string of length 3
+ * "SET name Aziz" is sent like this:
+ *     *3\r\n            3 words
+ *     $3\r\nSET\r\n     a word of 3 characters
  *     $4\r\nname\r\n
  *     $4\r\nAziz\r\n
  *
- * We also accept "inline" commands (plain text ending in a newline),
- * so you can test the server with tools like nc or telnet:
- *
- *     SET name Aziz\n
+ * Replies start with one character that says their type:
+ *     +OK          simple text      -ERR ...   error
+ *     :42          number           $4 Aziz    text with its length
+ *     $-1          nothing (nil)    *2 ...     a list
  */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
-#include <stddef.h>
 #include "config.h"
-#include "status.h"
 
-/* A growable byte buffer (used for incoming data and outgoing replies). */
-typedef struct {
-    char *data;
-    size_t length;     /* bytes currently stored  */
-    size_t capacity;   /* bytes allocated         */
-} Buffer;
-
-void buffer_init(Buffer *buffer);
-Status buffer_append(Buffer *buffer, const char *bytes, size_t count);
-Status buffer_append_string(Buffer *buffer, const char *text);
-void buffer_consume(Buffer *buffer, size_t count);
-void buffer_free(Buffer *buffer);
-
-/* One parsed command, e.g. argv = {"SET", "name", "Aziz"}, argc = 3. */
 typedef struct {
     int argc;
-    char *argv[MAX_ARGS];
+    char argv[MAX_ARGS][MAX_VALUE_LEN + 1];
 } Request;
 
-void request_free(Request *request);
-
-typedef enum {
-    PARSE_OK,          /* a full request was parsed                     */
-    PARSE_INCOMPLETE,  /* need more bytes from the socket, try later    */
-    PARSE_ERROR        /* the client sent something invalid             */
-} ParseResult;
+typedef struct {
+    char data[REPLY_SIZE];
+    int length;
+} Reply;
 
 /*
- * Tries to parse ONE request from the start of data.
- * On PARSE_OK:    *request is filled and *consumed says how many bytes
- *                 were used (the caller removes them from its buffer).
- * On PARSE_ERROR: *error_message explains what was wrong.
+ * Tries to read one request from buf.
+ * Returns the number of bytes used, 0 if the request is not complete yet
+ * (wait for more data), or -1 if it is invalid (*error explains why).
  */
-ParseResult parse_request(const char *data, size_t length, Request *request,
-                          size_t *consumed, const char **error_message);
+int parse_request(const char *buf, int len, Request *request, const char **error);
 
-/* ---- Reply builders: each one appends a RESP reply to out ---- */
-Status reply_simple(Buffer *out, const char *message);     /* +OK          */
-Status reply_error(Buffer *out, const char *message);      /* -ERR message */
-Status reply_integer(Buffer *out, long long value);        /* :42          */
-Status reply_bulk(Buffer *out, const char *value);         /* $4 Aziz      */
-Status reply_null(Buffer *out);                            /* $-1 (nil)    */
-Status reply_array_header(Buffer *out, size_t count);      /* *3           */
+void reply_init(Reply *reply);
+void reply_simple(Reply *reply, const char *text);
+void reply_error(Reply *reply, const char *text);
+void reply_integer(Reply *reply, long long number);
+void reply_bulk(Reply *reply, const char *text);
+void reply_null(Reply *reply);
+void reply_array(Reply *reply, int count);
 
-#endif /* PROTOCOL_H */
+#endif

@@ -1,23 +1,23 @@
 /*
  * status.h
- * One shared list of result codes used by every module.
- * Using an enum instead of random -1 / -2 values makes the
- * code easier to read and the compiler can check it (Module 4).
+ * Return codes shared by the whole project (enum + typedef, Module IV).
  */
 #ifndef STATUS_H
 #define STATUS_H
 
 typedef enum {
-    STATUS_OK = 0,
-    STATUS_NOT_FOUND,      /* key does not exist                  */
-    STATUS_NO_MEMORY,      /* malloc / calloc / realloc failed    */
-    STATUS_NOT_INTEGER,    /* INCR on a value that is not a number */
-    STATUS_OVERFLOW,       /* INCR would overflow a long long     */
-    STATUS_INVALID_ARG,    /* NULL pointer or bad parameter       */
-    STATUS_IO_ERROR        /* file could not be read or written   */
+    STATUS_OK,
+    STATUS_NOT_FOUND,
+    STATUS_NO_MEMORY,
+    STATUS_NOT_INTEGER,
+    STATUS_OUT_OF_RANGE,
+    STATUS_TOO_LONG,
+    STATUS_FILE_ERROR
 } Status;
 
-/* Returns a human readable message for a status code. */
-const char *status_to_string(Status status);
+const char *status_message(Status status);
 
-#endif /* STATUS_H */
+/* Returns 1 if text is a whole number like "42" or "-7" (max 18 digits). */
+int is_number(const char *text);
+
+#endif
