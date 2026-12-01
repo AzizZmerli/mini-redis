@@ -41,11 +41,12 @@ jobs:
 
       - name: Smoke test (server + client)
         run: |
-          ./build/mini-redis-server --port 6399 --file ci.mrdb &
+          cd build
+          ./mini-redis-server 6399 &
           SERVER_PID=$!
           sleep 1
-          ./build/mini-redis-cli --port 6399 SET course "Programming I"
-          test "$(./build/mini-redis-cli --port 6399 GET course)" = '"Programming I"'
-          kill -TERM "$SERVER_PID"
+          ./mini-redis-cli -p 6399 SET course "Programming I"
+          test "$(./mini-redis-cli -p 6399 GET course)" = '"Programming I"'
+          ./mini-redis-cli -p 6399 SHUTDOWN
           wait "$SERVER_PID"
-          test -f ci.mrdb
+          test -f dump.mrdb
