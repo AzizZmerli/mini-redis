@@ -26,6 +26,7 @@ add_library(miniredis_core STATIC
     src/commands.c
     src/persistence.c
     src/server.c
+    src/thread_pool.c
 )
 target_include_directories(miniredis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(miniredis_core PUBLIC Threads::Threads)

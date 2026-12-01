@@ -2,207 +2,163 @@
 
 ![CI](https://github.com/AzizZmerli/mini-redis/actions/workflows/ci.yml/badge.svg)
 
-A small, multi-threaded, in-memory key-value database server written in C.
-It speaks the real Redis protocol (RESP), so the official `redis-cli` and
-`redis-benchmark` tools can talk to it directly.
+Our group project for **Programming I (C)** at IE University.
 
-Group project for **Programming I (C)**, IE University, BCSAI.
+Mini-Redis is a small key-value database server written in C, inspired by
+[Redis](https://redis.io). A server keeps the data in memory, and clients connect
+to it over TCP to store and read values. We used it to put together what we
+learned in the course: pointers and structs, linked lists, files, the
+preprocessor, bit manipulation, threads and sockets.
 
----
+## What it can do
 
-## Features
+- Store text values under keys (`SET`, `GET`, `DEL`, `EXISTS`)
+- Counters (`INCR`, `DECR`)
+- Keys that expire after some seconds (`SET key value EX 60`, `EXPIRE`, `TTL`)
+- List keys with a pattern (`KEYS user:*`)
+- Save the data to a file (`SAVE`), and load it again when the server starts
+- Serve several clients at the same time with a thread pool
+- Stop cleanly with `SHUTDOWN` (saves first)
 
-- TCP server that serves many clients at the same time (one thread per client)
-- Thread-safe hash table written from scratch (separate chaining, automatic resizing)
-- Redis-compatible commands: `SET`, `GET`, `DEL`, `EXISTS`, `INCR`, `DECR`,
-  `EXPIRE`, `TTL`, `KEYS`, `DBSIZE`, `FLUSHALL`, `SAVE`, `PING`, `ECHO`, `HELP`, `QUIT`
-- Key expiration (`SET key value EX 60`, `EXPIRE`, `TTL`)
-- Saving to disk: `SAVE`, plus an automatic save on Ctrl+C; the data is loaded again on startup
-- Our own command line client, `mini-redis-cli`
-- Input checking: limits on request size, number of arguments and string lengths
-- 42 GoogleTest unit tests, with CI on Linux and macOS
+## Build
 
-## Quick start
-
-### 1. Install the dependencies (conda)
+You need CMake, a C compiler and GoogleTest. The easiest way is with conda:
 
 ```bash
 conda env create -f environment.yml
 conda activate mini-redis
 ```
 
-You can also use your system's compiler and CMake. If GoogleTest is not
-installed, CMake downloads it automatically.
-
-### 2. Build
+Then build (works on Linux, macOS and WSL):
 
 ```bash
 cmake -B build
 cmake --build build
 ```
 
-This creates two programs, `build/mini-redis-server` and `build/mini-redis-cli`.
+This creates `build/mini-redis-server`, `build/mini-redis-cli` and the tests.
 
-### 3. Run the server
+## Run
 
-```bash
-./build/mini-redis-server
-```
+Terminal 1, the server:
 
 ```
-[INFO]  loaded 0 keys from 'dump.mrdb'
-[INFO]  Mini-Redis listening on 127.0.0.1:6379 (press Ctrl+C to stop)
+$ ./build/mini-redis-server
+[server] loaded 0 keys from dump.mrdb
+[server] listening on 127.0.0.1:6379 with 16 worker threads
 ```
 
-Options:
-
-| Option        | Default     | Meaning                     |
-|---------------|-------------|-----------------------------|
-| `--host IP`   | `127.0.0.1` | address to listen on        |
-| `--port N`    | `6379`      | TCP port                    |
-| `--file PATH` | `dump.mrdb` | file used by `SAVE`         |
-
-### 4. Talk to it
-
-Open a second terminal and use our client:
+Terminal 2, the client:
 
 ```
 $ ./build/mini-redis-cli
-127.0.0.1:6379> SET name Aziz
+Connected to Mini-Redis on port 6379. Type HELP for the commands.
+mini-redis> SET name Aziz
 OK
-127.0.0.1:6379> GET name
+mini-redis> GET name
 "Aziz"
-127.0.0.1:6379> SET code 1234 EX 60
-OK
-127.0.0.1:6379> TTL code
-(integer) 60
-127.0.0.1:6379> INCR visits
+mini-redis> INCR visits
 (integer) 1
-127.0.0.1:6379> KEYS *
-1) "name"
-2) "code"
-3) "visits"
+mini-redis> SET code 1234 EX 60
+OK
+mini-redis> TTL code
+(integer) 60
+mini-redis> SHUTDOWN
+OK
 ```
 
-Or run a single command: `./build/mini-redis-cli GET name`
+You can also run one command directly: `./build/mini-redis-cli GET name`.
+Use another port with `./build/mini-redis-server 6380` and `./build/mini-redis-cli -p 6380`.
 
-**If you have Redis installed**, the official tools work too:
-
-```bash
-redis-cli PING
-redis-benchmark -t set,get -n 100000 -c 50 -q
-```
+Note: Ctrl+C stops the server without saving. Use `SAVE` or `SHUTDOWN` to keep your data.
 
 ## Commands
 
-| Command                     | Reply                                         |
-|-----------------------------|-----------------------------------------------|
-| `PING [message]`            | `PONG`, or the message                        |
-| `ECHO message`              | the message                                   |
-| `SET key value [EX sec]`    | `OK` (optional expiry in seconds)             |
-| `GET key`                   | the value, or `(nil)`                         |
-| `DEL key [key ...]`         | number of keys deleted                        |
-| `EXISTS key [key ...]`      | number of keys that exist                     |
-| `INCR key` / `DECR key`     | the new number                                |
-| `EXPIRE key seconds`        | `1` if the key exists, `0` if not             |
-| `TTL key`                   | seconds left, `-1` no expiry, `-2` no key     |
-| `KEYS pattern`              | matching keys (`*` and `?` wildcards)         |
-| `DBSIZE`                    | number of keys                                |
-| `FLUSHALL`                  | deletes everything                            |
-| `SAVE`                      | writes the database to disk                   |
-| `HELP`                      | list of commands                              |
-| `QUIT`                      | closes the connection                         |
+| Command | What it does |
+|---|---|
+| `PING [message]` | answers PONG (or the message) |
+| `SET key value [EX seconds]` | stores a value, optionally with an expiry time |
+| `GET key` | returns the value, or (nil) |
+| `DEL key [key ...]` | deletes keys, returns how many were deleted |
+| `EXISTS key [key ...]` | how many of the keys exist |
+| `INCR key` / `DECR key` | adds or subtracts 1 |
+| `EXPIRE key seconds` | sets an expiry time on an existing key |
+| `TTL key` | seconds left (-1 = never expires, -2 = no such key) |
+| `KEYS pattern` | keys matching a pattern with `*` and `?` |
+| `DBSIZE` | number of keys |
+| `FLUSHALL` | deletes everything |
+| `SAVE` | writes the database to `dump.mrdb` |
+| `HELP` | list of commands |
+| `QUIT` | closes the connection |
+| `SHUTDOWN` | saves and stops the server |
 
 ## How it works
 
 ```
-  redis-cli / mini-redis-cli                 mini-redis-server
-  --------------------------                 -----------------
-                                     +------------------------------+
-   "SET name Aziz"  ---- TCP ---->   | main thread: accept()        |
-                                     |   creates one thread/client  |
-                                     +--------------+---------------+
-                                                    |
-                                     +--------------v---------------+
-                                     | client thread                |
-                                     |  recv() -> protocol.c parse  |
-                                     |  commands.c execute          |
-                                     |  send() reply                |
-                                     +--------------+---------------+
-                                                    |
-                                     +--------------v---------------+
-                                     | hashtable.c (shared, mutex)  |
-                                     |  buckets -> linked lists     |
-                                     +--------------+---------------+
-                                                    | SAVE / Ctrl+C
-                                     +--------------v---------------+
-   "+OK"  <------ TCP -----------    | persistence.c -> dump.mrdb   |
-                                     +------------------------------+
+mini-redis-cli  --TCP-->  server.c       main thread: select() + accept()
+                              |
+                          thread_pool.c  a worker thread takes the client
+                              |
+                          protocol.c     reads the request
+                              |
+                          commands.c     runs the command
+                              |
+                          hashtable.c    the data (protected by a mutex)
+                              |
+                          persistence.c  SAVE / SHUTDOWN write dump.mrdb
 ```
+
+Requests and replies use RESP, the same text format as Redis. Because of that,
+the official `redis-cli` can also talk to our server for simple commands.
+
+## Where we used each part of the course
+
+| Course topic | Where in our code |
+|---|---|
+| Module I: error handling (errno, perror), GoogleTest, CMake | every file, `tests/` |
+| Module II: pointers, structs, malloc/free, function pointers | `Entry` and `HashTable` structs, `Task` in the thread pool |
+| Linked lists (insert / delete) | each bucket of the hash table |
+| Recursion | `match_pattern()` for KEYS, `print_reply()` in the client |
+| Module III: binary files (fwrite, fread, fseek) | `persistence.c` |
+| Module III: preprocessor (#define, #ifdef, `__FILE__`, `__LINE__`) | `config.h`, `DEBUG_PRINT`, `MSG_NOSIGNAL` check |
+| Module IV: bit shifts and masks, enum, typedef | `hash_key()`, `& (NUM_BUCKETS - 1)`, `Status`, `CommandType` |
+| Module V: mutex, condition variables, thread pool | `hashtable.c`, `thread_pool.c` |
+| Module VI: TCP sockets, setsockopt, select | `server.c`, `client_main.c` |
 
 ## Project structure
 
 ```
-mini-redis/
-|-- CMakeLists.txt          build configuration
-|-- environment.yml         conda dependencies
-|-- include/                header files (public interfaces)
-|   |-- config.h            constants + logging macros
-|   |-- status.h            shared error codes (enum)
-|   |-- hashtable.h         thread-safe hash table
-|   |-- protocol.h          RESP parser + reply builders
-|   |-- commands.h          command table + dispatcher
-|   |-- persistence.h       save / load
-|   `-- server.h            TCP server
-|-- src/
-|   |-- main.c              server entry point (argument parsing)
-|   |-- client_main.c       mini-redis-cli entry point
-|   |-- hashtable.c
-|   |-- protocol.c
-|   |-- commands.c
-|   |-- persistence.c
-|   |-- server.c
-|   `-- status.c
-|-- tests/                  GoogleTest unit tests
-`-- .github/workflows/      CI pipeline
+include/            header files
+src/
+  main.c            starts the server
+  server.c          sockets and client handling
+  thread_pool.c     worker threads
+  protocol.c        reading requests, building replies
+  commands.c        the commands
+  hashtable.c       the database
+  persistence.c     saving and loading
+  status.c          error codes
+  client_main.c     mini-redis-cli
+tests/              GoogleTest tests
 ```
 
-## Course topics used
-
-| Topic                         | Where                                                       |
-|-------------------------------|-------------------------------------------------------------|
-| Pointers, dynamic memory      | linked lists in `hashtable.c`, growable `Buffer` in `protocol.c` (safe `realloc`) |
-| Structs, typedef, enums       | `Entry`, `HashTable`, `Request`, `CommandInfo`, `Status`, `CommandType` |
-| Function pointers             | `EntryVisitor` used by `ht_foreach()` to save the database  |
-| Error handling                | `Status` codes everywhere, `errno` / `perror` / `strerror`, input limits |
-| File I/O                      | `persistence.c` (`fopen`, `fprintf`, `fwrite`, `fread`, atomic `rename`) |
-| Preprocessor                  | include guards, constants in `config.h`, `LOG_DEBUG` with `#ifdef DEBUG` |
-| Bit manipulation              | djb2 hash (`hash << 5`), bucket index with `hash & (capacity - 1)` |
-| Threads and mutexes           | one `pthread` per client, mutex in the hash table and client counter |
-| Sockets                       | `socket`, `bind`, `listen`, `accept`, `recv`, `send`, `connect` |
-| Testing and build             | CMake, GoogleTest, GitHub Actions, conda                    |
-
-## Testing
+## Tests
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The tests cover the hash table (including 8 threads incrementing the same key
-at once), the protocol parser (valid, incomplete and malicious input), every
-command, and saving and loading files.
+34 tests: hash table (including 8 threads incrementing the same key), request
+parsing with good and bad input, every command, saving and loading, and the
+thread pool. GitHub Actions runs them on Linux and macOS for every push.
 
-To see debug logs, build with `-DENABLE_DEBUG_LOGS=ON`.
+To see debug messages, build with `cmake -B build -DENABLE_DEBUG_LOGS=ON`.
 
-## Limitations
+## Limits
 
-- Values are text strings: a value cannot contain the `\0` byte.
-- Only string values (no lists, sets or hashes like real Redis).
-- One thread per client is simple but does not scale to thousands of clients.
-- No authentication: by default the server only listens on `127.0.0.1`
-  (your own machine) for this reason.
+- Values are text up to 512 characters, keys up to 64.
+- At most 16 clients are served at the same time; the next ones wait in a queue.
+- No password, so the server only accepts connections from the same computer.
 
 ## Team
 
