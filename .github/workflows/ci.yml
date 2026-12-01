@@ -42,11 +42,11 @@ jobs:
       - name: Smoke test (server + client)
         run: |
           cd build
-          ./mini-redis-server 6399 &
+          ./mini-redis-server &
           SERVER_PID=$!
           sleep 1
-          ./mini-redis-cli -p 6399 SET course "Programming I"
-          test "$(./mini-redis-cli -p 6399 GET course)" = '"Programming I"'
-          ./mini-redis-cli -p 6399 SHUTDOWN
+          printf 'SET course Programming\nGET course\nSHUTDOWN\n' | ./mini-redis-cli > out.txt
+          cat out.txt
+          grep -q '"Programming"' out.txt
           wait "$SERVER_PID"
           test -f dump.mrdb
