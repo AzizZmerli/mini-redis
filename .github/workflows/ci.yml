@@ -1,0 +1,51 @@
+# Builds the project and runs all tests on every push and pull request,
+# on both Linux and macOS, using the same conda environment as we do locally.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        shell: bash -el {0}   # needed so "conda activate" works in each step
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up conda environment
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          environment-file: environment.yml
+          activate-environment: mini-redis
+          auto-activate-base: false
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test (server + client)
+        run: |
+          ./build/mini-redis-server --port 6399 --file ci.mrdb &
+          SERVER_PID=$!
+          sleep 1
+          ./build/mini-redis-cli --port 6399 SET course "Programming I"
+          test "$(./build/mini-redis-cli --port 6399 GET course)" = '"Programming I"'
+          kill -TERM "$SERVER_PID"
+          wait "$SERVER_PID"
+          test -f ci.mrdb
