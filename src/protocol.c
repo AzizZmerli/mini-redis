@@ -1,179 +1,73 @@
-/*
- * protocol.c
- * The client decides every length in a request, so we check every
- * number before we copy anything. A bad request must never crash the server.
- */
+/* protocol.c - reading and writing lines on a socket, used by server and client */
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
+#include "config.h"
 #include "protocol.h"
 
-/*
- * Reads a number followed by \r\n, starting at position pos.
- * Returns the position right after \r\n, 0 if the data is not complete yet,
- * or -1 if it is not a valid number.
- */
-static int read_number(const char *buf, int len, int pos, int *number)
-{
-    int value = 0;
-    int digits = 0;
-    int negative = 0;
+/* If the other side closes while we send, Linux would kill our program with
+   SIGPIPE. MSG_NOSIGNAL turns that off. macOS doesn't have it (Module III #ifdef). */
+#ifdef MSG_NOSIGNAL
+#define SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SEND_FLAGS 0
+#endif
 
-    if (pos < len && buf[pos] == '-') {
-        negative = 1;
-        pos++;
-    }
-    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
-        value = value * 10 + (buf[pos] - '0');
-        digits++;
-        pos++;
-        if (digits > 6) {
-            return -1;              /* much bigger than anything we accept */
+int read_line(int sock, char *line, int size)
+{
+    int length = 0;
+    int too_long = 0;
+    char c;
+
+    /* one byte at a time: simple, and we never read past the '\n' */
+    while (recv(sock, &c, 1, 0) == 1) {
+        if (c == '\n') {
+            line[length] = '\0';
+            return too_long ? LINE_SIZE : length;
+        }
+        if (length < size - 1) {
+            line[length] = c;
+            length++;
+        } else {
+            too_long = 1;               /* keep reading until '\n', but drop it */
         }
     }
-
-    if (pos >= len) {
-        return 0;                   /* need more data */
-    }
-    if (buf[pos] != '\r' || digits == 0) {
-        return -1;
-    }
-    if (pos + 1 >= len) {
-        return 0;
-    }
-    if (buf[pos + 1] != '\n') {
-        return -1;
-    }
-
-    if (negative) {
-        value = -value;
-    }
-    *number = value;
-    return pos + 2;
+    return -1;
 }
 
-int parse_request(const char *buf, int len, Request *request, const char **error)
+int send_line(int sock, const char *text)
 {
-    int pos;
-    int count;
-    int size;
-    int i;
+    char buffer[REPLY_SIZE + 1];
+    int length = snprintf(buffer, sizeof(buffer), "%s\n", text);
 
-    request->argc = 0;
-    if (len == 0) {
-        return 0;
-    }
-    if (buf[0] != '*') {
-        *error = "expected '*' at the start of the request";
-        return -1;
-    }
+    return send(sock, buffer, length, SEND_FLAGS) == length ? 0 : -1;
+}
 
-    /* how many words */
-    pos = read_number(buf, len, 1, &count);
-    if (pos == 0) {
-        return 0;
-    }
-    if (pos < 0 || count < 1 || count > MAX_ARGS) {
-        *error = "invalid number of words";
-        return -1;
-    }
+/* We don't use strtok() here: it keeps a hidden static pointer between calls,
+   so two worker threads using it at the same time would mix up their lines. */
+int split_words(char *line, char *words[], int max_words)
+{
+    int count = 0;
+    char *p = line;
 
-    /* each word: $<size>\r\n<text>\r\n */
-    for (i = 0; i < count; i++) {
-        if (pos >= len) {
-            return 0;
+    while (*p != '\0') {
+        while (*p == ' ') {
+            p++;                                /* skip spaces */
         }
-        if (buf[pos] != '$') {
-            *error = "expected '$' before each word";
-            return -1;
+        if (*p == '\0') {
+            break;
         }
-        pos = read_number(buf, len, pos + 1, &size);
-        if (pos == 0) {
-            return 0;
+        if (count == max_words) {
+            return max_words + 1;               /* too many words */
         }
-        if (pos < 0 || size < 0) {
-            *error = "invalid word length";
-            return -1;
+        words[count++] = p;                     /* a word starts here */
+        while (*p != '\0' && *p != ' ') {
+            p++;
         }
-        if (size > MAX_VALUE_LEN) {
-            *error = "word is too long";
-            return -1;
+        if (*p == ' ') {
+            *p = '\0';                          /* end the word */
+            p++;
         }
-        if (pos + size + 2 > len) {
-            return 0;               /* the word has not fully arrived */
-        }
-        if (buf[pos + size] != '\r' || buf[pos + size + 1] != '\n') {
-            *error = "missing \\r\\n after a word";
-            return -1;
-        }
-        memcpy(request->argv[i], buf + pos, size);
-        request->argv[i][size] = '\0';
-        pos = pos + size + 2;
     }
-
-    request->argc = count;
-    return pos;
-}
-
-/* ---------- replies ---------- */
-
-void reply_init(Reply *reply)
-{
-    reply->length = 0;
-    reply->data[0] = '\0';
-}
-
-/* Adds text at the end of the reply. REPLY_SIZE is big enough for every
-   reply we build (the limits in config.h make sure of that). */
-static void reply_add(Reply *reply, const char *text)
-{
-    int n = strlen(text);
-
-    if (reply->length + n >= REPLY_SIZE) {
-        return;
-    }
-    memcpy(reply->data + reply->length, text, n);
-    reply->length = reply->length + n;
-    reply->data[reply->length] = '\0';
-}
-
-void reply_simple(Reply *reply, const char *text)
-{
-    reply_add(reply, "+");
-    reply_add(reply, text);
-    reply_add(reply, "\r\n");
-}
-
-void reply_error(Reply *reply, const char *text)
-{
-    reply_add(reply, "-ERR ");
-    reply_add(reply, text);
-    reply_add(reply, "\r\n");
-}
-
-void reply_integer(Reply *reply, long long number)
-{
-    char line[32];
-    snprintf(line, sizeof(line), ":%lld\r\n", number);
-    reply_add(reply, line);
-}
-
-void reply_bulk(Reply *reply, const char *text)
-{
-    char header[32];
-    snprintf(header, sizeof(header), "$%d\r\n", (int)strlen(text));
-    reply_add(reply, header);
-    reply_add(reply, text);
-    reply_add(reply, "\r\n");
-}
-
-void reply_null(Reply *reply)
-{
-    reply_add(reply, "$-1\r\n");
-}
-
-void reply_array(Reply *reply, int count)
-{
-    char header[32];
-    snprintf(header, sizeof(header), "*%d\r\n", count);
-    reply_add(reply, header);
+    return count;
 }
