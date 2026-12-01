@@ -20,7 +20,6 @@ find_package(Threads REQUIRED)
 
 # ---- Core library: everything except the two main() files ----
 add_library(miniredis_core STATIC
-    src/status.c
     src/hashtable.c
     src/protocol.c
     src/commands.c
