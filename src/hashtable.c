@@ -1,129 +1,65 @@
 /*
  * hashtable.c
- * Implementation of the thread-safe hash table.
+ * Hash table with linked lists in each bucket.
  *
- * Convention used in this file:
- *   - Public functions (ht_...) lock the mutex, call a helper, unlock.
- *   - Helpers ending in _locked assume the mutex is ALREADY held.
- *   This keeps every lock/unlock pair in one easy-to-check place.
+ * Every public function locks the mutex at the start and unlocks it
+ * before returning. The static helpers expect the lock to be held already.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <limits.h>
 #include "hashtable.h"
-#include "config.h"
 
-/* ------------------------------------------------------------------ */
-/* Small helpers                                                       */
-/* ------------------------------------------------------------------ */
-
-/* Our own strdup (strdup is not part of standard C99). */
-static char *copy_string(const char *source)
-{
-    size_t length = strlen(source) + 1;   /* +1 for the '\0' */
-    char *copy = malloc(length);
-    if (copy == NULL) {
-        return NULL;
-    }
-    memcpy(copy, source, length);
-    return copy;
-}
-
-/*
- * djb2 hash function by Dan Bernstein.
- * (hash << 5) + hash is the same as hash * 33, but uses a bit shift
- * (bit manipulation, Module 4).
- */
-unsigned long ht_hash(const char *key)
+/* djb2 hash function.
+   (hash << 5) + hash is the same as hash * 33, done with a bit shift (Module IV). */
+unsigned long hash_key(const char *key)
 {
     unsigned long hash = 5381;
-    int c;
-    while ((c = (unsigned char)*key++) != 0) {
-        hash = ((hash << 5) + hash) + (unsigned long)c;
+    int i;
+
+    for (i = 0; key[i] != '\0'; i++) {
+        hash = (hash << 5) + hash + (unsigned char)key[i];
     }
     return hash;
 }
 
-/*
- * Because capacity is a power of two, "hash % capacity" can be
- * replaced by the faster "hash & (capacity - 1)".
- * Example: capacity 16 -> mask 0b1111 keeps only the last 4 bits.
- */
-static size_t bucket_index(unsigned long hash, size_t capacity)
+/* NUM_BUCKETS is a power of two (1024 = 10000000000 in binary), so
+   hash & (NUM_BUCKETS - 1) keeps only the last 10 bits.
+   It gives the same result as hash % NUM_BUCKETS. */
+static int bucket_index(const char *key)
 {
-    return (size_t)(hash & (capacity - 1));
+    return (int)(hash_key(key) & (NUM_BUCKETS - 1));
 }
 
-/* Round up to the next power of two using bit tricks. */
-static size_t next_power_of_two(size_t n)
+static int is_expired(Entry *entry)
 {
-    size_t power = 1;
-    while (power < n) {
-        power <<= 1;
+    return entry->expires_at != 0 && time(NULL) >= entry->expires_at;
+}
+
+/* Takes an entry out of its linked list and frees it. */
+static void remove_entry(HashTable *table, int index, Entry *previous, Entry *entry)
+{
+    if (previous == NULL) {
+        table->buckets[index] = entry->next;   /* it was the first one */
+    } else {
+        previous->next = entry->next;
     }
-    return power;
-}
-
-static int is_expired(const Entry *entry, time_t now)
-{
-    return entry->expires_at != 0 && now >= entry->expires_at;
-}
-
-static void free_entry(Entry *entry)
-{
-    free(entry->key);
-    free(entry->value);
     free(entry);
+    table->count--;
 }
 
-/*
- * Simple glob matching used by the KEYS command.
- *   *  matches any number of characters (also zero)
- *   ?  matches exactly one character
- * Recursive version: short and easy to follow.
- */
-int pattern_match(const char *pattern, const char *text)
+/* Looks for a key in its bucket. An expired key is deleted here
+   and we answer as if it was never there. */
+static Entry *find_entry(HashTable *table, const char *key)
 {
-    if (*pattern == '\0') {
-        return *text == '\0';
-    }
-    if (*pattern == '*') {
-        /* Either '*' matches nothing, or it eats one character of text. */
-        return pattern_match(pattern + 1, text) ||
-               (*text != '\0' && pattern_match(pattern, text + 1));
-    }
-    if (*text != '\0' && (*pattern == '?' || *pattern == *text)) {
-        return pattern_match(pattern + 1, text + 1);
-    }
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Internal helpers (mutex must already be held)                       */
-/* ------------------------------------------------------------------ */
-
-/*
- * Finds a live entry. If the entry exists but has expired, it is
- * removed right here ("lazy expiration", the same idea Redis uses).
- */
-static Entry *find_locked(HashTable *table, const char *key)
-{
-    size_t index = bucket_index(ht_hash(key), table->capacity);
+    int index = bucket_index(key);
     Entry *previous = NULL;
     Entry *current = table->buckets[index];
-    time_t now = time(NULL);
 
     while (current != NULL) {
         if (strcmp(current->key, key) == 0) {
-            if (is_expired(current, now)) {
-                if (previous == NULL) {
-                    table->buckets[index] = current->next;
-                } else {
-                    previous->next = current->next;
-                }
-                free_entry(current);
-                table->count--;
+            if (is_expired(current)) {
+                remove_entry(table, index, previous, current);
                 return NULL;
             }
             return current;
@@ -134,139 +70,45 @@ static Entry *find_locked(HashTable *table, const char *key)
     return NULL;
 }
 
-/* Doubles the number of buckets and moves every entry to its new bucket. */
-static Status grow_locked(HashTable *table)
+/* Adds a new entry at the start of its bucket list. */
+static Status insert_entry(HashTable *table, const char *key, const char *value, time_t expires_at)
 {
-    size_t new_capacity = table->capacity * 2;
-    Entry **new_buckets = calloc(new_capacity, sizeof(Entry *));
-    if (new_buckets == NULL) {
-        return STATUS_NO_MEMORY;
-    }
-
-    for (size_t i = 0; i < table->capacity; i++) {
-        Entry *current = table->buckets[i];
-        while (current != NULL) {
-            Entry *next = current->next;
-            size_t index = bucket_index(ht_hash(current->key), new_capacity);
-            current->next = new_buckets[index];   /* insert at head */
-            new_buckets[index] = current;
-            current = next;
-        }
-    }
-
-    free(table->buckets);
-    table->buckets = new_buckets;
-    table->capacity = new_capacity;
-    LOG_DEBUG("hash table grew to %zu buckets", new_capacity);
-    return STATUS_OK;
-}
-
-static Status set_locked(HashTable *table, const char *key,
-                         const char *value, time_t expires_at)
-{
-    Entry *existing = find_locked(table, key);
-
-    if (existing != NULL) {
-        /* Key already there: just replace the value. */
-        char *new_value = copy_string(value);
-        if (new_value == NULL) {
-            return STATUS_NO_MEMORY;
-        }
-        free(existing->value);
-        existing->value = new_value;
-        existing->expires_at = expires_at;
-        return STATUS_OK;
-    }
-
-    /* Grow first if the table is getting too full. */
-    if ((double)(table->count + 1) / (double)table->capacity > MAX_LOAD_FACTOR) {
-        if (grow_locked(table) != STATUS_OK) {
-            return STATUS_NO_MEMORY;
-        }
-    }
-
+    int index = bucket_index(key);
     Entry *entry = malloc(sizeof(Entry));
+
     if (entry == NULL) {
         return STATUS_NO_MEMORY;
     }
-    entry->key = copy_string(key);
-    entry->value = copy_string(value);
-    if (entry->key == NULL || entry->value == NULL) {
-        free(entry->key);      /* free(NULL) is safe */
-        free(entry->value);
-        free(entry);
-        return STATUS_NO_MEMORY;
-    }
+    strcpy(entry->key, key);
+    strcpy(entry->value, value);
     entry->expires_at = expires_at;
-
-    size_t index = bucket_index(ht_hash(key), table->capacity);
     entry->next = table->buckets[index];
     table->buckets[index] = entry;
     table->count++;
     return STATUS_OK;
 }
 
-/* Walks the whole table and removes every expired entry. */
-static void purge_expired_locked(HashTable *table)
+void ht_init(HashTable *table)
 {
-    time_t now = time(NULL);
-    for (size_t i = 0; i < table->capacity; i++) {
-        Entry **link = &table->buckets[i];   /* pointer to pointer trick */
-        while (*link != NULL) {
-            Entry *current = *link;
-            if (is_expired(current, now)) {
-                *link = current->next;
-                free_entry(current);
-                table->count--;
-            } else {
-                link = &current->next;
-            }
-        }
+    int i;
+
+    for (i = 0; i < NUM_BUCKETS; i++) {
+        table->buckets[i] = NULL;
     }
-}
-
-/* ------------------------------------------------------------------ */
-/* Public API                                                          */
-/* ------------------------------------------------------------------ */
-
-HashTable *ht_create(size_t initial_capacity)
-{
-    if (initial_capacity == 0) {
-        initial_capacity = INITIAL_CAPACITY;
-    }
-
-    HashTable *table = malloc(sizeof(HashTable));
-    if (table == NULL) {
-        return NULL;
-    }
-
-    table->capacity = next_power_of_two(initial_capacity);
     table->count = 0;
-    table->buckets = calloc(table->capacity, sizeof(Entry *)); /* all NULL */
-    if (table->buckets == NULL) {
-        free(table);
-        return NULL;
-    }
-
-    if (pthread_mutex_init(&table->lock, NULL) != 0) {
-        free(table->buckets);
-        free(table);
-        return NULL;
-    }
-    return table;
+    pthread_mutex_init(&table->lock, NULL);
 }
 
 void ht_clear(HashTable *table)
 {
-    if (table == NULL) {
-        return;
-    }
+    int i;
+
     pthread_mutex_lock(&table->lock);
-    for (size_t i = 0; i < table->capacity; i++) {
+    for (i = 0; i < NUM_BUCKETS; i++) {
         Entry *current = table->buckets[i];
         while (current != NULL) {
             Entry *next = current->next;
-            free_entry(current);
+            free(current);
             current = next;
         }
         table->buckets[i] = NULL;
@@ -275,265 +117,230 @@ void ht_clear(HashTable *table)
     pthread_mutex_unlock(&table->lock);
 }
 
-void ht_destroy(HashTable *table)
+void ht_free(HashTable *table)
 {
-    if (table == NULL) {
-        return;
-    }
     ht_clear(table);
     pthread_mutex_destroy(&table->lock);
-    free(table->buckets);
-    free(table);
 }
 
-Status ht_set(HashTable *table, const char *key, const char *value)
+Status ht_set(HashTable *table, const char *key, const char *value, time_t expires_at)
 {
-    return ht_set_with_expiry(table, key, value, 0);
-}
+    Entry *entry;
+    Status status = STATUS_OK;
 
-Status ht_set_with_expiry(HashTable *table, const char *key,
-                          const char *value, time_t expires_at)
-{
-    if (table == NULL || key == NULL || value == NULL) {
-        return STATUS_INVALID_ARG;
+    if (strlen(key) > MAX_KEY_LEN || strlen(value) > MAX_VALUE_LEN) {
+        return STATUS_TOO_LONG;
     }
-    pthread_mutex_lock(&table->lock);
-    Status status = set_locked(table, key, value, expires_at);
-    pthread_mutex_unlock(&table->lock);
-    return status;
-}
-
-Status ht_get(HashTable *table, const char *key, char **out_value)
-{
-    if (table == NULL || key == NULL || out_value == NULL) {
-        return STATUS_INVALID_ARG;
-    }
-    *out_value = NULL;
 
     pthread_mutex_lock(&table->lock);
-    Status status = STATUS_NOT_FOUND;
-    Entry *entry = find_locked(table, key);
+    entry = find_entry(table, key);
     if (entry != NULL) {
-        /* Return a copy: another thread could change the original
-           right after we unlock. */
-        *out_value = copy_string(entry->value);
-        status = (*out_value != NULL) ? STATUS_OK : STATUS_NO_MEMORY;
+        strcpy(entry->value, value);        /* key exists: replace the value */
+        entry->expires_at = expires_at;
+    } else {
+        status = insert_entry(table, key, value, expires_at);
     }
     pthread_mutex_unlock(&table->lock);
     return status;
 }
 
-Status ht_delete(HashTable *table, const char *key)
+/* value_out must have room for MAX_VALUE_LEN + 1 characters.
+   We copy the value because another thread could change it after we unlock. */
+Status ht_get(HashTable *table, const char *key, char *value_out)
 {
-    if (table == NULL || key == NULL) {
-        return STATUS_INVALID_ARG;
-    }
+    Entry *entry;
+    Status status = STATUS_NOT_FOUND;
 
     pthread_mutex_lock(&table->lock);
-    Status status = STATUS_NOT_FOUND;
-    /* find_locked first so an expired key counts as "not found". */
-    if (find_locked(table, key) != NULL) {
-        size_t index = bucket_index(ht_hash(key), table->capacity);
-        Entry **link = &table->buckets[index];
-        while (*link != NULL) {
-            if (strcmp((*link)->key, key) == 0) {
-                Entry *victim = *link;
-                *link = victim->next;
-                free_entry(victim);
-                table->count--;
-                status = STATUS_OK;
-                break;
-            }
-            link = &(*link)->next;
-        }
+    entry = find_entry(table, key);
+    if (entry != NULL) {
+        strcpy(value_out, entry->value);
+        status = STATUS_OK;
     }
     pthread_mutex_unlock(&table->lock);
     return status;
+}
+
+/* Returns 1 if the key was deleted, 0 if it did not exist. */
+int ht_delete(HashTable *table, const char *key)
+{
+    int index = bucket_index(key);
+    Entry *previous = NULL;
+    Entry *current;
+    int deleted = 0;
+
+    pthread_mutex_lock(&table->lock);
+    current = table->buckets[index];
+    while (current != NULL) {
+        if (strcmp(current->key, key) == 0) {
+            if (!is_expired(current)) {
+                deleted = 1;
+            }
+            remove_entry(table, index, previous, current);
+            break;
+        }
+        previous = current;
+        current = current->next;
+    }
+    pthread_mutex_unlock(&table->lock);
+    return deleted;
 }
 
 int ht_exists(HashTable *table, const char *key)
 {
-    if (table == NULL || key == NULL) {
-        return 0;
-    }
+    int found;
+
     pthread_mutex_lock(&table->lock);
-    int found = (find_locked(table, key) != NULL);
+    found = (find_entry(table, key) != NULL);
     pthread_mutex_unlock(&table->lock);
     return found;
 }
 
-/*
- * Reads the current value as a number, adds delta, writes it back.
- * Everything happens while holding the lock, so two clients running
- * INCR at the same time can never lose an update (no data race).
- */
-Status ht_incr_by(HashTable *table, const char *key,
-                  long long delta, long long *out_result)
+/* Reads the number, adds amount and writes it back, all while holding
+   the lock. Without the lock two INCR at the same time could lose one. */
+Status ht_incr(HashTable *table, const char *key, long long amount, long long *result)
 {
-    if (table == NULL || key == NULL || out_result == NULL) {
-        return STATUS_INVALID_ARG;
-    }
+    Entry *entry;
+    long long number = 0;
+    char text[32];
+    Status status = STATUS_OK;
 
     pthread_mutex_lock(&table->lock);
-    Status status = STATUS_OK;
-    long long current = 0;
-    time_t expires_at = 0;
-    Entry *entry = find_locked(table, key);
+    entry = find_entry(table, key);
 
     if (entry != NULL) {
-        char *end = NULL;
-        errno = 0;
-        current = strtoll(entry->value, &end, 10);
-        if (errno != 0 || end == entry->value || *end != '\0') {
+        if (!is_number(entry->value)) {
             status = STATUS_NOT_INTEGER;
-        }
-        expires_at = entry->expires_at;   /* INCR keeps the TTL */
-    }
-
-    if (status == STATUS_OK) {
-        if ((delta > 0 && current > LLONG_MAX - delta) ||
-            (delta < 0 && current < LLONG_MIN - delta)) {
-            status = STATUS_OVERFLOW;
+        } else {
+            number = atoll(entry->value);
         }
     }
 
     if (status == STATUS_OK) {
-        char buffer[32];
-        current += delta;
-        snprintf(buffer, sizeof buffer, "%lld", current);
-        status = set_locked(table, key, buffer, expires_at);
-        if (status == STATUS_OK) {
-            *out_result = current;
+        number = number + amount;
+        if (number > MAX_NUMBER || number < -MAX_NUMBER) {
+            status = STATUS_OUT_OF_RANGE;
         }
+    }
+
+    if (status == STATUS_OK) {
+        snprintf(text, sizeof(text), "%lld", number);
+        if (entry != NULL) {
+            strcpy(entry->value, text);     /* keeps its expiry time */
+        } else {
+            status = insert_entry(table, key, text, 0);
+        }
+        *result = number;
     }
 
     pthread_mutex_unlock(&table->lock);
     return status;
 }
 
-Status ht_expire(HashTable *table, const char *key, long long seconds)
+/* Returns 1 if the key exists (and now expires), 0 if not.
+   Like Redis, a time of 0 or less deletes the key right away. */
+int ht_expire(HashTable *table, const char *key, long long seconds)
 {
-    if (table == NULL || key == NULL) {
-        return STATUS_INVALID_ARG;
-    }
+    Entry *entry;
+    int found = 0;
+
     if (seconds <= 0) {
-        /* Same as Redis: a TTL of zero or less deletes the key now. */
         return ht_delete(table, key);
     }
 
     pthread_mutex_lock(&table->lock);
-    Status status = STATUS_NOT_FOUND;
-    Entry *entry = find_locked(table, key);
+    entry = find_entry(table, key);
     if (entry != NULL) {
-        entry->expires_at = time(NULL) + (time_t)seconds;
-        status = STATUS_OK;
+        entry->expires_at = time(NULL) + seconds;
+        found = 1;
     }
     pthread_mutex_unlock(&table->lock);
-    return status;
+    return found;
 }
 
-/* out_ttl: seconds left, or -1 if the key never expires. */
-Status ht_ttl(HashTable *table, const char *key, long long *out_ttl)
+/* Seconds left before the key expires.
+   Same answers as Redis: -2 if the key does not exist, -1 if it never expires. */
+long long ht_ttl(HashTable *table, const char *key)
 {
-    if (table == NULL || key == NULL || out_ttl == NULL) {
-        return STATUS_INVALID_ARG;
-    }
+    Entry *entry;
+    long long ttl = -2;
 
     pthread_mutex_lock(&table->lock);
-    Status status = STATUS_NOT_FOUND;
-    Entry *entry = find_locked(table, key);
+    entry = find_entry(table, key);
     if (entry != NULL) {
         if (entry->expires_at == 0) {
-            *out_ttl = -1;
+            ttl = -1;
         } else {
-            *out_ttl = (long long)(entry->expires_at - time(NULL));
+            ttl = (long long)(entry->expires_at - time(NULL));
         }
-        status = STATUS_OK;
     }
     pthread_mutex_unlock(&table->lock);
-    return status;
+    return ttl;
 }
 
-size_t ht_count(HashTable *table)
+/* Number of keys that have not expired. */
+int ht_count(HashTable *table)
 {
-    if (table == NULL) {
-        return 0;
-    }
-    pthread_mutex_lock(&table->lock);
-    purge_expired_locked(table);
-    size_t count = table->count;
-    pthread_mutex_unlock(&table->lock);
-    return count;
-}
-
-/*
- * Returns a malloc'ed array of copied keys that match the pattern.
- * Free it with ht_free_keys(). Returns NULL if nothing matched or
- * if memory ran out (*out_count is 0 in both cases).
- */
-char **ht_keys(HashTable *table, const char *pattern, size_t *out_count)
-{
-    if (out_count != NULL) {
-        *out_count = 0;
-    }
-    if (table == NULL || pattern == NULL || out_count == NULL) {
-        return NULL;
-    }
+    int i;
+    int total = 0;
+    Entry *current;
 
     pthread_mutex_lock(&table->lock);
-    purge_expired_locked(table);
-
-    char **keys = NULL;
-    if (table->count > 0) {
-        keys = malloc(table->count * sizeof(char *));
-    }
-
-    size_t found = 0;
-    if (keys != NULL) {
-        for (size_t i = 0; i < table->capacity; i++) {
-            for (Entry *e = table->buckets[i]; e != NULL; e = e->next) {
-                if (pattern_match(pattern, e->key)) {
-                    char *copy = copy_string(e->key);
-                    if (copy != NULL) {
-                        keys[found++] = copy;
-                    }
-                }
+    for (i = 0; i < NUM_BUCKETS; i++) {
+        for (current = table->buckets[i]; current != NULL; current = current->next) {
+            if (!is_expired(current)) {
+                total++;
             }
         }
     }
     pthread_mutex_unlock(&table->lock);
-
-    if (found == 0) {
-        free(keys);
-        return NULL;
-    }
-    *out_count = found;
-    return keys;
+    return total;
 }
 
-void ht_free_keys(char **keys, size_t count)
+/* Copies the keys that match pattern into keys[]. Returns how many. */
+int ht_keys(HashTable *table, const char *pattern, char keys[][MAX_KEY_LEN + 1], int max_keys)
 {
-    if (keys == NULL) {
-        return;
-    }
-    for (size_t i = 0; i < count; i++) {
-        free(keys[i]);
-    }
-    free(keys);
-}
+    int i;
+    int found = 0;
+    Entry *current;
 
-/* Calls visit() once for every live entry (used by persistence.c). */
-void ht_foreach(HashTable *table, EntryVisitor visit, void *user_data)
-{
-    if (table == NULL || visit == NULL) {
-        return;
-    }
     pthread_mutex_lock(&table->lock);
-    purge_expired_locked(table);
-    for (size_t i = 0; i < table->capacity; i++) {
-        for (Entry *e = table->buckets[i]; e != NULL; e = e->next) {
-            visit(e->key, e->value, e->expires_at, user_data);
+    for (i = 0; i < NUM_BUCKETS && found < max_keys; i++) {
+        for (current = table->buckets[i]; current != NULL && found < max_keys; current = current->next) {
+            if (!is_expired(current) && match_pattern(pattern, current->key)) {
+                strcpy(keys[found], current->key);
+                found++;
+            }
         }
     }
     pthread_mutex_unlock(&table->lock);
+    return found;
+}
+
+/* Pattern matching for KEYS, written with recursion (Recursion session).
+     *  matches any group of characters (also none)
+     ?  matches exactly one character
+   Example: "user:*" matches "user:1" and "user:42". */
+int match_pattern(const char *pattern, const char *text)
+{
+    /* base case: end of the pattern, the text must also be finished */
+    if (*pattern == '\0') {
+        return *text == '\0';
+    }
+
+    if (*pattern == '*') {
+        /* try "* matches nothing", then "* eats one more character" */
+        if (match_pattern(pattern + 1, text)) {
+            return 1;
+        }
+        if (*text != '\0' && match_pattern(pattern, text + 1)) {
+            return 1;
+        }
+        return 0;
+    }
+
+    if (*text != '\0' && (*pattern == '?' || *pattern == *text)) {
+        return match_pattern(pattern + 1, text + 1);
+    }
+    return 0;
 }

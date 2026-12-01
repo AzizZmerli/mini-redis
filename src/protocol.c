@@ -1,326 +1,179 @@
 /*
  * protocol.c
- * RESP parser and reply builders.
- *
- * The parser never trusts the client: every length is checked
- * against the limits in config.h before we allocate memory.
+ * The client decides every length in a request, so we check every
+ * number before we copy anything. A bad request must never crash the server.
  */
-#include <stdlib.h>
-#include <string.h>
 #include <stdio.h>
+#include <string.h>
 #include "protocol.h"
 
-/* ------------------------------------------------------------------ */
-/* Buffer                                                              */
-/* ------------------------------------------------------------------ */
-
-void buffer_init(Buffer *buffer)
-{
-    buffer->data = NULL;
-    buffer->length = 0;
-    buffer->capacity = 0;
-}
-
-Status buffer_append(Buffer *buffer, const char *bytes, size_t count)
-{
-    if (buffer == NULL || (bytes == NULL && count > 0)) {
-        return STATUS_INVALID_ARG;
-    }
-
-    if (buffer->length + count > buffer->capacity) {
-        size_t new_capacity = (buffer->capacity == 0) ? 256 : buffer->capacity;
-        while (new_capacity < buffer->length + count) {
-            new_capacity *= 2;
-        }
-        /* Safe realloc pattern: use a temporary pointer so the old
-           memory is not lost if realloc fails. */
-        char *new_data = realloc(buffer->data, new_capacity);
-        if (new_data == NULL) {
-            return STATUS_NO_MEMORY;
-        }
-        buffer->data = new_data;
-        buffer->capacity = new_capacity;
-    }
-
-    if (count > 0) {
-        memcpy(buffer->data + buffer->length, bytes, count);
-        buffer->length += count;
-    }
-    return STATUS_OK;
-}
-
-Status buffer_append_string(Buffer *buffer, const char *text)
-{
-    return buffer_append(buffer, text, strlen(text));
-}
-
-/* Removes the first count bytes (they have been processed). */
-void buffer_consume(Buffer *buffer, size_t count)
-{
-    if (count >= buffer->length) {
-        buffer->length = 0;
-        return;
-    }
-    memmove(buffer->data, buffer->data + count, buffer->length - count);
-    buffer->length -= count;
-}
-
-void buffer_free(Buffer *buffer)
-{
-    free(buffer->data);
-    buffer_init(buffer);
-}
-
-/* ------------------------------------------------------------------ */
-/* Request                                                             */
-/* ------------------------------------------------------------------ */
-
-void request_free(Request *request)
-{
-    for (int i = 0; i < request->argc; i++) {
-        free(request->argv[i]);
-        request->argv[i] = NULL;
-    }
-    request->argc = 0;
-}
-
-/* Copies count bytes into a new '\0'-terminated string. */
-static char *copy_bytes(const char *bytes, size_t count)
-{
-    char *copy = malloc(count + 1);
-    if (copy == NULL) {
-        return NULL;
-    }
-    memcpy(copy, bytes, count);
-    copy[count] = '\0';
-    return copy;
-}
-
 /*
- * Looks for "\r\n" starting at position start.
- * Returns the index of '\r', or -1 if the line is not complete yet.
+ * Reads a number followed by \r\n, starting at position pos.
+ * Returns the position right after \r\n, 0 if the data is not complete yet,
+ * or -1 if it is not a valid number.
  */
-static long find_crlf(const char *data, size_t length, size_t start)
+static int read_number(const char *buf, int len, int pos, int *number)
 {
-    for (size_t i = start; i + 1 < length; i++) {
-        if (data[i] == '\r' && data[i + 1] == '\n') {
-            return (long)i;
-        }
-    }
-    return -1;
-}
-
-/*
- * Parses a whole number written between data[start] and data[end].
- * Returns 0 on success, -1 if it is not a valid number.
- * (We do it by hand because the text is not '\0'-terminated.)
- */
-static int parse_number(const char *data, size_t start, size_t end, long *out)
-{
-    long value = 0;
+    int value = 0;
+    int digits = 0;
     int negative = 0;
-    size_t i = start;
 
-    if (i < end && data[i] == '-') {
+    if (pos < len && buf[pos] == '-') {
         negative = 1;
-        i++;
+        pos++;
     }
-    if (i == end || end - i > 9) {   /* empty, or too many digits */
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        value = value * 10 + (buf[pos] - '0');
+        digits++;
+        pos++;
+        if (digits > 6) {
+            return -1;              /* much bigger than anything we accept */
+        }
+    }
+
+    if (pos >= len) {
+        return 0;                   /* need more data */
+    }
+    if (buf[pos] != '\r' || digits == 0) {
         return -1;
     }
-    for (; i < end; i++) {
-        if (data[i] < '0' || data[i] > '9') {
+    if (pos + 1 >= len) {
+        return 0;
+    }
+    if (buf[pos + 1] != '\n') {
+        return -1;
+    }
+
+    if (negative) {
+        value = -value;
+    }
+    *number = value;
+    return pos + 2;
+}
+
+int parse_request(const char *buf, int len, Request *request, const char **error)
+{
+    int pos;
+    int count;
+    int size;
+    int i;
+
+    request->argc = 0;
+    if (len == 0) {
+        return 0;
+    }
+    if (buf[0] != '*') {
+        *error = "expected '*' at the start of the request";
+        return -1;
+    }
+
+    /* how many words */
+    pos = read_number(buf, len, 1, &count);
+    if (pos == 0) {
+        return 0;
+    }
+    if (pos < 0 || count < 1 || count > MAX_ARGS) {
+        *error = "invalid number of words";
+        return -1;
+    }
+
+    /* each word: $<size>\r\n<text>\r\n */
+    for (i = 0; i < count; i++) {
+        if (pos >= len) {
+            return 0;
+        }
+        if (buf[pos] != '$') {
+            *error = "expected '$' before each word";
             return -1;
         }
-        value = value * 10 + (data[i] - '0');
+        pos = read_number(buf, len, pos + 1, &size);
+        if (pos == 0) {
+            return 0;
+        }
+        if (pos < 0 || size < 0) {
+            *error = "invalid word length";
+            return -1;
+        }
+        if (size > MAX_VALUE_LEN) {
+            *error = "word is too long";
+            return -1;
+        }
+        if (pos + size + 2 > len) {
+            return 0;               /* the word has not fully arrived */
+        }
+        if (buf[pos + size] != '\r' || buf[pos + size + 1] != '\n') {
+            *error = "missing \\r\\n after a word";
+            return -1;
+        }
+        memcpy(request->argv[i], buf + pos, size);
+        request->argv[i][size] = '\0';
+        pos = pos + size + 2;
     }
-    *out = negative ? -value : value;
-    return 0;
+
+    request->argc = count;
+    return pos;
 }
 
-/* Parses the RESP array format: *<count>\r\n then <count> bulk strings. */
-static ParseResult parse_resp_array(const char *data, size_t length,
-                                    Request *request, size_t *consumed,
-                                    const char **error_message)
+/* ---------- replies ---------- */
+
+void reply_init(Reply *reply)
 {
-    long line_end = find_crlf(data, length, 1);
-    if (line_end < 0) {
-        return PARSE_INCOMPLETE;
-    }
-
-    long count;
-    if (parse_number(data, 1, (size_t)line_end, &count) != 0) {
-        *error_message = "Protocol error: invalid multibulk length";
-        return PARSE_ERROR;
-    }
-    if (count < 0 || count > MAX_ARGS) {
-        *error_message = "Protocol error: too many arguments";
-        return PARSE_ERROR;
-    }
-
-    size_t position = (size_t)line_end + 2;   /* skip \r\n */
-
-    for (long i = 0; i < count; i++) {
-        if (position >= length) {
-            request_free(request);
-            return PARSE_INCOMPLETE;
-        }
-        if (data[position] != '$') {
-            request_free(request);
-            *error_message = "Protocol error: expected '$'";
-            return PARSE_ERROR;
-        }
-
-        line_end = find_crlf(data, length, position + 1);
-        if (line_end < 0) {
-            request_free(request);
-            return PARSE_INCOMPLETE;
-        }
-
-        long arg_length;
-        if (parse_number(data, position + 1, (size_t)line_end, &arg_length) != 0 ||
-            arg_length < 0 || arg_length > MAX_ARG_LENGTH) {
-            request_free(request);
-            *error_message = "Protocol error: invalid bulk length";
-            return PARSE_ERROR;
-        }
-
-        size_t arg_start = (size_t)line_end + 2;
-        if (arg_start + (size_t)arg_length + 2 > length) {
-            request_free(request);
-            return PARSE_INCOMPLETE;   /* the string has not fully arrived */
-        }
-        if (data[arg_start + arg_length] != '\r' ||
-            data[arg_start + arg_length + 1] != '\n') {
-            request_free(request);
-            *error_message = "Protocol error: missing CRLF after bulk string";
-            return PARSE_ERROR;
-        }
-
-        request->argv[request->argc] = copy_bytes(data + arg_start, (size_t)arg_length);
-        if (request->argv[request->argc] == NULL) {
-            request_free(request);
-            *error_message = "Server out of memory";
-            return PARSE_ERROR;
-        }
-        request->argc++;
-        position = arg_start + (size_t)arg_length + 2;
-    }
-
-    *consumed = position;
-    return PARSE_OK;
+    reply->length = 0;
+    reply->data[0] = '\0';
 }
 
-/* Parses an inline command: words separated by spaces, ending in \n. */
-static ParseResult parse_inline(const char *data, size_t length,
-                                Request *request, size_t *consumed,
-                                const char **error_message)
+/* Adds text at the end of the reply. REPLY_SIZE is big enough for every
+   reply we build (the limits in config.h make sure of that). */
+static void reply_add(Reply *reply, const char *text)
 {
-    const char *newline = memchr(data, '\n', length);
-    if (newline == NULL) {
-        return PARSE_INCOMPLETE;
+    int n = strlen(text);
+
+    if (reply->length + n >= REPLY_SIZE) {
+        return;
     }
-
-    size_t line_length = (size_t)(newline - data);
-    size_t i = 0;
-
-    while (i < line_length) {
-        /* skip spaces, tabs and the '\r' of a "\r\n" ending */
-        while (i < line_length && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r')) {
-            i++;
-        }
-        if (i >= line_length) {
-            break;
-        }
-
-        size_t word_start = i;
-        while (i < line_length && data[i] != ' ' && data[i] != '\t' && data[i] != '\r') {
-            i++;
-        }
-
-        if (request->argc >= MAX_ARGS) {
-            request_free(request);
-            *error_message = "Protocol error: too many arguments";
-            return PARSE_ERROR;
-        }
-        request->argv[request->argc] = copy_bytes(data + word_start, i - word_start);
-        if (request->argv[request->argc] == NULL) {
-            request_free(request);
-            *error_message = "Server out of memory";
-            return PARSE_ERROR;
-        }
-        request->argc++;
-    }
-
-    *consumed = line_length + 1;   /* +1 for the '\n' */
-    return PARSE_OK;
+    memcpy(reply->data + reply->length, text, n);
+    reply->length = reply->length + n;
+    reply->data[reply->length] = '\0';
 }
 
-ParseResult parse_request(const char *data, size_t length, Request *request,
-                          size_t *consumed, const char **error_message)
+void reply_simple(Reply *reply, const char *text)
 {
-    request->argc = 0;
-    *consumed = 0;
-    *error_message = NULL;
-
-    if (data == NULL || length == 0) {
-        return PARSE_INCOMPLETE;
-    }
-    if (data[0] == '*') {
-        return parse_resp_array(data, length, request, consumed, error_message);
-    }
-    return parse_inline(data, length, request, consumed, error_message);
+    reply_add(reply, "+");
+    reply_add(reply, text);
+    reply_add(reply, "\r\n");
 }
 
-/* ------------------------------------------------------------------ */
-/* Replies                                                             */
-/* ------------------------------------------------------------------ */
-
-Status reply_simple(Buffer *out, const char *message)
+void reply_error(Reply *reply, const char *text)
 {
-    if (buffer_append_string(out, "+") != STATUS_OK ||
-        buffer_append_string(out, message) != STATUS_OK) {
-        return STATUS_NO_MEMORY;
-    }
-    return buffer_append_string(out, "\r\n");
+    reply_add(reply, "-ERR ");
+    reply_add(reply, text);
+    reply_add(reply, "\r\n");
 }
 
-Status reply_error(Buffer *out, const char *message)
+void reply_integer(Reply *reply, long long number)
 {
-    if (buffer_append_string(out, "-") != STATUS_OK ||
-        buffer_append_string(out, message) != STATUS_OK) {
-        return STATUS_NO_MEMORY;
-    }
-    return buffer_append_string(out, "\r\n");
+    char line[32];
+    snprintf(line, sizeof(line), ":%lld\r\n", number);
+    reply_add(reply, line);
 }
 
-Status reply_integer(Buffer *out, long long value)
-{
-    char text[32];
-    snprintf(text, sizeof text, ":%lld\r\n", value);
-    return buffer_append_string(out, text);
-}
-
-Status reply_bulk(Buffer *out, const char *value)
+void reply_bulk(Reply *reply, const char *text)
 {
     char header[32];
-    size_t length = strlen(value);
-    snprintf(header, sizeof header, "$%zu\r\n", length);
-    if (buffer_append_string(out, header) != STATUS_OK ||
-        buffer_append(out, value, length) != STATUS_OK) {
-        return STATUS_NO_MEMORY;
-    }
-    return buffer_append_string(out, "\r\n");
+    snprintf(header, sizeof(header), "$%d\r\n", (int)strlen(text));
+    reply_add(reply, header);
+    reply_add(reply, text);
+    reply_add(reply, "\r\n");
 }
 
-Status reply_null(Buffer *out)
+void reply_null(Reply *reply)
 {
-    return buffer_append_string(out, "$-1\r\n");
+    reply_add(reply, "$-1\r\n");
 }
 
-Status reply_array_header(Buffer *out, size_t count)
+void reply_array(Reply *reply, int count)
 {
     char header[32];
-    snprintf(header, sizeof header, "*%zu\r\n", count);
-    return buffer_append_string(out, header);
+    snprintf(header, sizeof(header), "*%d\r\n", count);
+    reply_add(reply, header);
 }
