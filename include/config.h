@@ -19,7 +19,9 @@
 
 /* debug messages only exist when we compile with -DDEBUG (Module III) */
 #ifdef DEBUG
-#define DEBUG_PRINT(msg) printf("[debug] %s:%d: %s\n", __FILE__, __LINE__, msg)
+#define DEBUG_PRINT(msg) \
+    printf("[debug] %s:%d: %s\n", \
+           __FILE__, __LINE__, msg)
 #else
 #define DEBUG_PRINT(msg)
 #endif
