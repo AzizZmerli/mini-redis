@@ -32,11 +32,13 @@
  * (conditional compilation, Module 3). In a normal build
  * it becomes an empty statement and costs nothing.
  */
-#define LOG_INFO(...)  do { fprintf(stdout, "[INFO]  "); fprintf(stdout, __VA_ARGS__); fprintf(stdout, "\n"); fflush(stdout); } while (0)
-#define LOG_ERROR(...) do { fprintf(stderr, "[ERROR] "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+/* flockfile() keeps the 3 fprintf calls together, so lines printed by
+ * different client threads at the same moment do not get mixed up. */
+#define LOG_INFO(...)  do { flockfile(stdout); fprintf(stdout, "[INFO]  "); fprintf(stdout, __VA_ARGS__); fprintf(stdout, "\n"); fflush(stdout); funlockfile(stdout); } while (0)
+#define LOG_ERROR(...) do { flockfile(stderr); fprintf(stderr, "[ERROR] "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); funlockfile(stderr); } while (0)
 
 #ifdef DEBUG
-#define LOG_DEBUG(...) do { fprintf(stderr, "[DEBUG] %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#define LOG_DEBUG(...) do { flockfile(stderr); fprintf(stderr, "[DEBUG] %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); funlockfile(stderr); } while (0)
 #else
 #define LOG_DEBUG(...) do { } while (0)
 #endif
