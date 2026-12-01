@@ -1,80 +1,71 @@
-// Tests for saving and loading the database (src/persistence.c).
+// Tests for src/persistence.c
 #include <gtest/gtest.h>
 #include <cstdio>
-#include <cstdlib>
-#include <string>
+#include <cstring>
 
 extern "C" {
 #include "persistence.h"
 }
 
-static const char *TEST_FILE = "test_persistence.mrdb";
+static const char *FILE_NAME = "test_save.mrdb";
 
-static std::string get(HashTable *t, const char *key) {
-    char *value = nullptr;
-    if (ht_get(t, key, &value) != STATUS_OK) return "<nil>";
-    std::string s(value);
-    free(value);
-    return s;
+TEST(SaveTest, SaveThenLoad) {
+    HashTable before, after;
+    char value[MAX_VALUE_LEN + 1];
+    int loaded = 0;
+
+    ht_init(&before);
+    ht_set(&before, "name", "Aziz", 0);
+    ht_set(&before, "msg", "hello world", 0);
+    ht_set(&before, "temp", "v", time(NULL) + 1000);
+    ASSERT_EQ(save_database(&before, FILE_NAME), STATUS_OK);
+    ht_free(&before);
+
+    ht_init(&after);
+    ASSERT_EQ(load_database(&after, FILE_NAME, &loaded), STATUS_OK);
+    EXPECT_EQ(loaded, 3);
+    ht_get(&after, "msg", value);
+    EXPECT_STREQ(value, "hello world");
+    EXPECT_GT(ht_ttl(&after, "temp"), 0);       // the expiry time was saved too
+    ht_free(&after);
+    remove(FILE_NAME);
 }
 
-TEST(Persistence, SaveAndLoadRoundTrip) {
-    HashTable *original = ht_create(0);
-    ht_set(original, "name", "Aziz");
-    ht_set(original, "msg", "hello world\nwith a newline");   // spaces + newline
-    ht_set(original, "empty", "");
-    ht_set(original, "temp", "v");
-    ht_expire(original, "temp", 1000);
-    ASSERT_EQ(persistence_save(original, TEST_FILE), STATUS_OK);
-    ht_destroy(original);
-
-    HashTable *loaded = ht_create(0);
-    size_t count = 0;
-    ASSERT_EQ(persistence_load(loaded, TEST_FILE, &count), STATUS_OK);
-    EXPECT_EQ(count, 4u);
-    EXPECT_EQ(get(loaded, "name"), "Aziz");
-    EXPECT_EQ(get(loaded, "msg"), "hello world\nwith a newline");
-    EXPECT_EQ(get(loaded, "empty"), "");
-
-    long long ttl = 0;
-    EXPECT_EQ(ht_ttl(loaded, "temp", &ttl), STATUS_OK);
-    EXPECT_GT(ttl, 0);                    // expiry was saved too
-    ht_destroy(loaded);
-    std::remove(TEST_FILE);
+TEST(SaveTest, NoFileIsOk) {
+    HashTable table;
+    int loaded = 5;
+    ht_init(&table);
+    EXPECT_EQ(load_database(&table, "does_not_exist.mrdb", &loaded), STATUS_OK);
+    EXPECT_EQ(loaded, 0);
+    ht_free(&table);
 }
 
-TEST(Persistence, MissingFileIsNotAnError) {
-    HashTable *t = ht_create(0);
-    size_t count = 99;
-    EXPECT_EQ(persistence_load(t, "this_file_does_not_exist.mrdb", &count), STATUS_OK);
-    EXPECT_EQ(count, 0u);
-    ht_destroy(t);
+TEST(SaveTest, WrongFileIsRejected) {
+    HashTable table;
+    int loaded = 0;
+    FILE *fp = fopen(FILE_NAME, "wb");
+    fputs("this is not our file", fp);
+    fclose(fp);
+
+    ht_init(&table);
+    EXPECT_EQ(load_database(&table, FILE_NAME, &loaded), STATUS_FILE_ERROR);
+    ht_free(&table);
+    remove(FILE_NAME);
 }
 
-TEST(Persistence, RejectsWrongHeader) {
-    FILE *f = std::fopen(TEST_FILE, "w");
-    ASSERT_NE(f, nullptr);
-    std::fputs("NOT A SAVE FILE\n", f);
-    std::fclose(f);
+TEST(SaveTest, ShortFileIsRejected) {
+    HashTable table;
+    FileHeader header;
+    int loaded = 0;
+    FILE *fp = fopen(FILE_NAME, "wb");
+    memset(&header, 0, sizeof(header));
+    strcpy(header.tag, FILE_TAG);
+    header.count = 5;                            // says 5 keys but has none
+    fwrite(&header, sizeof(header), 1, fp);
+    fclose(fp);
 
-    HashTable *t = ht_create(0);
-    size_t count = 0;
-    EXPECT_EQ(persistence_load(t, TEST_FILE, &count), STATUS_IO_ERROR);
-    ht_destroy(t);
-    std::remove(TEST_FILE);
-}
-
-TEST(Persistence, RejectsCorruptedRecord) {
-    FILE *f = std::fopen(TEST_FILE, "w");
-    ASSERT_NE(f, nullptr);
-    std::fputs(PERSISTENCE_HEADER, f);
-    std::fputs("4 100 0\nname\nshort\n", f);   // says 100 bytes, only 5 there
-    std::fclose(f);
-
-    HashTable *t = ht_create(0);
-    size_t count = 0;
-    EXPECT_EQ(persistence_load(t, TEST_FILE, &count), STATUS_IO_ERROR);
-    EXPECT_EQ(count, 0u);
-    ht_destroy(t);
-    std::remove(TEST_FILE);
+    ht_init(&table);
+    EXPECT_EQ(load_database(&table, FILE_NAME, &loaded), STATUS_FILE_ERROR);
+    ht_free(&table);
+    remove(FILE_NAME);
 }

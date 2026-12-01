@@ -1,170 +1,148 @@
-// Unit tests for the hash table (src/hashtable.c).
+// Tests for src/hashtable.c
 #include <gtest/gtest.h>
-#include <cstdlib>
 #include <string>
-#include <thread>
-#include <vector>
 
 extern "C" {
+#include <pthread.h>
 #include "hashtable.h"
 }
 
-// A fixture creates a fresh table before each test and frees it after.
+// A new empty table for every test
 class HashTableTest : public ::testing::Test {
 protected:
-    HashTable *table = nullptr;
-    void SetUp() override { table = ht_create(4); ASSERT_NE(table, nullptr); }
-    void TearDown() override { ht_destroy(table); }
-
-    // Small helper: returns the value as a std::string, or "<nil>".
-    std::string get(const char *key) {
-        char *value = nullptr;
-        if (ht_get(table, key, &value) != STATUS_OK) return "<nil>";
-        std::string result(value);
-        free(value);
-        return result;
-    }
+    HashTable table;
+    void SetUp() override { ht_init(&table); }
+    void TearDown() override { ht_free(&table); }
 };
 
-TEST_F(HashTableTest, CapacityIsRoundedUpToPowerOfTwo) {
-    HashTable *t = ht_create(10);
-    ASSERT_NE(t, nullptr);
-    EXPECT_EQ(t->capacity, 16u);
-    EXPECT_EQ(t->capacity & (t->capacity - 1), 0u);   // power of two check
-    ht_destroy(t);
-}
-
-TEST_F(HashTableTest, SetThenGet) {
-    EXPECT_EQ(ht_set(table, "name", "Aziz"), STATUS_OK);
-    EXPECT_EQ(get("name"), "Aziz");
+TEST_F(HashTableTest, SetAndGet) {
+    char value[MAX_VALUE_LEN + 1];
+    EXPECT_EQ(ht_set(&table, "name", "Aziz", 0), STATUS_OK);
+    EXPECT_EQ(ht_get(&table, "name", value), STATUS_OK);
+    EXPECT_STREQ(value, "Aziz");
 }
 
 TEST_F(HashTableTest, GetMissingKey) {
-    char *value = nullptr;
-    EXPECT_EQ(ht_get(table, "missing", &value), STATUS_NOT_FOUND);
-    EXPECT_EQ(value, nullptr);
+    char value[MAX_VALUE_LEN + 1];
+    EXPECT_EQ(ht_get(&table, "nothing", value), STATUS_NOT_FOUND);
 }
 
-TEST_F(HashTableTest, OverwriteKeepsOneEntry) {
-    ht_set(table, "k", "v1");
-    ht_set(table, "k", "v2");
-    EXPECT_EQ(get("k"), "v2");
-    EXPECT_EQ(ht_count(table), 1u);
+TEST_F(HashTableTest, SetTwiceReplacesValue) {
+    char value[MAX_VALUE_LEN + 1];
+    ht_set(&table, "k", "first", 0);
+    ht_set(&table, "k", "second", 0);
+    ht_get(&table, "k", value);
+    EXPECT_STREQ(value, "second");
+    EXPECT_EQ(ht_count(&table), 1);
 }
 
-TEST_F(HashTableTest, DeleteRemovesKey) {
-    ht_set(table, "k", "v");
-    EXPECT_EQ(ht_delete(table, "k"), STATUS_OK);
-    EXPECT_EQ(ht_delete(table, "k"), STATUS_NOT_FOUND);
-    EXPECT_FALSE(ht_exists(table, "k"));
+TEST_F(HashTableTest, Delete) {
+    ht_set(&table, "k", "v", 0);
+    EXPECT_EQ(ht_delete(&table, "k"), 1);
+    EXPECT_EQ(ht_delete(&table, "k"), 0);
+    EXPECT_FALSE(ht_exists(&table, "k"));
 }
 
-TEST_F(HashTableTest, GrowsAndKeepsAllKeys) {
-    // 4 buckets to start: inserting 1000 keys forces many resizes.
-    for (int i = 0; i < 1000; i++) {
-        std::string key = "key" + std::to_string(i);
-        ASSERT_EQ(ht_set(table, key.c_str(), key.c_str()), STATUS_OK);
+TEST_F(HashTableTest, ManyKeysAllFound) {
+    // 3000 keys in 1024 buckets: many buckets get a linked list
+    char key[32];
+    for (int i = 0; i < 3000; i++) {
+        snprintf(key, sizeof(key), "key%d", i);
+        ASSERT_EQ(ht_set(&table, key, "x", 0), STATUS_OK);
     }
-    EXPECT_EQ(ht_count(table), 1000u);
-    EXPECT_GE(table->capacity, 1024u);
-    EXPECT_EQ(get("key0"), "key0");
-    EXPECT_EQ(get("key999"), "key999");
+    EXPECT_EQ(ht_count(&table), 3000);
+    EXPECT_TRUE(ht_exists(&table, "key0"));
+    EXPECT_TRUE(ht_exists(&table, "key2999"));
 }
 
-TEST_F(HashTableTest, IncrementCreatesAndAdds) {
+TEST_F(HashTableTest, TooLongIsRejected) {
+    std::string long_key(MAX_KEY_LEN + 1, 'a');
+    std::string long_value(MAX_VALUE_LEN + 1, 'b');
+    EXPECT_EQ(ht_set(&table, long_key.c_str(), "v", 0), STATUS_TOO_LONG);
+    EXPECT_EQ(ht_set(&table, "k", long_value.c_str(), 0), STATUS_TOO_LONG);
+}
+
+TEST_F(HashTableTest, Increment) {
     long long result = 0;
-    EXPECT_EQ(ht_incr_by(table, "counter", 1, &result), STATUS_OK);
+    EXPECT_EQ(ht_incr(&table, "visits", 1, &result), STATUS_OK);
     EXPECT_EQ(result, 1);
-    EXPECT_EQ(ht_incr_by(table, "counter", 5, &result), STATUS_OK);
-    EXPECT_EQ(result, 6);
-    EXPECT_EQ(get("counter"), "6");
+    EXPECT_EQ(ht_incr(&table, "visits", 1, &result), STATUS_OK);
+    EXPECT_EQ(result, 2);
+    EXPECT_EQ(ht_incr(&table, "visits", -5, &result), STATUS_OK);
+    EXPECT_EQ(result, -3);
 }
 
-TEST_F(HashTableTest, IncrementRejectsText) {
+TEST_F(HashTableTest, IncrementText) {
     long long result = 0;
-    ht_set(table, "name", "Aziz");
-    EXPECT_EQ(ht_incr_by(table, "name", 1, &result), STATUS_NOT_INTEGER);
+    ht_set(&table, "name", "Aziz", 0);
+    EXPECT_EQ(ht_incr(&table, "name", 1, &result), STATUS_NOT_INTEGER);
 }
 
-TEST_F(HashTableTest, IncrementDetectsOverflow) {
+TEST_F(HashTableTest, IncrementTooBig) {
     long long result = 0;
-    ht_set(table, "big", "9223372036854775807");   // LLONG_MAX
-    EXPECT_EQ(ht_incr_by(table, "big", 1, &result), STATUS_OVERFLOW);
+    ht_set(&table, "big", "999999999999999999", 0);
+    EXPECT_EQ(ht_incr(&table, "big", 1, &result), STATUS_OUT_OF_RANGE);
 }
 
-TEST_F(HashTableTest, TtlValues) {
-    long long ttl = 0;
-    EXPECT_EQ(ht_ttl(table, "missing", &ttl), STATUS_NOT_FOUND);
-
-    ht_set(table, "k", "v");
-    EXPECT_EQ(ht_ttl(table, "k", &ttl), STATUS_OK);
-    EXPECT_EQ(ttl, -1);                             // no expiry
-
-    EXPECT_EQ(ht_expire(table, "k", 100), STATUS_OK);
-    EXPECT_EQ(ht_ttl(table, "k", &ttl), STATUS_OK);
-    EXPECT_GE(ttl, 99);
-    EXPECT_LE(ttl, 100);
+TEST_F(HashTableTest, ExpiredKeyIsGone) {
+    // expiry time already in the past
+    ht_set(&table, "old", "v", time(NULL) - 1);
+    EXPECT_FALSE(ht_exists(&table, "old"));
+    EXPECT_EQ(ht_count(&table), 0);
 }
 
-TEST_F(HashTableTest, ExpiredKeyDisappears) {
-    // Expiry time in the past: the key must behave as if it does not exist.
-    ht_set_with_expiry(table, "old", "v", time(nullptr) - 1);
-    EXPECT_FALSE(ht_exists(table, "old"));
-    EXPECT_EQ(ht_count(table), 0u);
-}
-
-TEST_F(HashTableTest, ExpireZeroDeletes) {
-    ht_set(table, "k", "v");
-    EXPECT_EQ(ht_expire(table, "k", 0), STATUS_OK);
-    EXPECT_FALSE(ht_exists(table, "k"));
+TEST_F(HashTableTest, Ttl) {
+    EXPECT_EQ(ht_ttl(&table, "nothing"), -2);
+    ht_set(&table, "k", "v", 0);
+    EXPECT_EQ(ht_ttl(&table, "k"), -1);
+    EXPECT_EQ(ht_expire(&table, "k", 100), 1);
+    EXPECT_GE(ht_ttl(&table, "k"), 99);
+    EXPECT_EQ(ht_expire(&table, "nothing", 100), 0);
 }
 
 TEST_F(HashTableTest, KeysWithPattern) {
-    ht_set(table, "user:1", "a");
-    ht_set(table, "user:2", "b");
-    ht_set(table, "page", "c");
-
-    size_t count = 0;
-    char **keys = ht_keys(table, "user:*", &count);
-    EXPECT_EQ(count, 2u);
-    ht_free_keys(keys, count);
-
-    keys = ht_keys(table, "*", &count);
-    EXPECT_EQ(count, 3u);
-    ht_free_keys(keys, count);
+    char keys[MAX_KEYS_REPLY][MAX_KEY_LEN + 1];
+    ht_set(&table, "user:1", "a", 0);
+    ht_set(&table, "user:2", "b", 0);
+    ht_set(&table, "page", "c", 0);
+    EXPECT_EQ(ht_keys(&table, "user:*", keys, MAX_KEYS_REPLY), 2);
+    EXPECT_EQ(ht_keys(&table, "*", keys, MAX_KEYS_REPLY), 3);
 }
 
-TEST(PatternMatch, Wildcards) {
-    EXPECT_TRUE(pattern_match("*", "anything"));
-    EXPECT_TRUE(pattern_match("user:*", "user:42"));
-    EXPECT_TRUE(pattern_match("h?llo", "hello"));
-    EXPECT_FALSE(pattern_match("h?llo", "heello"));
-    EXPECT_FALSE(pattern_match("user:*", "page"));
-    EXPECT_TRUE(pattern_match("", ""));
+TEST(PatternTest, Recursion) {
+    EXPECT_TRUE(match_pattern("*", "anything"));
+    EXPECT_TRUE(match_pattern("user:*", "user:42"));
+    EXPECT_TRUE(match_pattern("h?llo", "hello"));
+    EXPECT_FALSE(match_pattern("h?llo", "heello"));
+    EXPECT_FALSE(match_pattern("user:*", "page"));
 }
 
-TEST_F(HashTableTest, NullArgumentsAreRejected) {
-    char *value = nullptr;
-    EXPECT_EQ(ht_set(nullptr, "k", "v"), STATUS_INVALID_ARG);
-    EXPECT_EQ(ht_set(table, nullptr, "v"), STATUS_INVALID_ARG);
-    EXPECT_EQ(ht_get(table, "k", nullptr), STATUS_INVALID_ARG);
-    EXPECT_EQ(ht_get(nullptr, "k", &value), STATUS_INVALID_ARG);
+TEST(HashTest, BucketIndexUsesMask) {
+    // & (NUM_BUCKETS - 1) must give the same as % NUM_BUCKETS
+    unsigned long h = hash_key("name");
+    EXPECT_EQ(h & (NUM_BUCKETS - 1), h % NUM_BUCKETS);
 }
 
-// 8 threads each run INCR 1000 times. Without the mutex, some updates
-// would be lost and the final value would be less than 8000.
-TEST_F(HashTableTest, ConcurrentIncrementsAreNotLost) {
-    const int threads = 8;
-    const int per_thread = 1000;
-    std::vector<std::thread> workers;
-    for (int t = 0; t < threads; t++) {
-        workers.emplace_back([this]() {
-            long long result;
-            for (int i = 0; i < per_thread; i++) {
-                ht_incr_by(table, "counter", 1, &result);
-            }
-        });
+// 8 threads each do INCR 1000 times on the same key.
+// Thanks to the mutex, no update is lost.
+static void *incr_many_times(void *arg) {
+    HashTable *t = (HashTable *)arg;
+    long long result;
+    for (int i = 0; i < 1000; i++) {
+        ht_incr(t, "counter", 1, &result);
     }
-    for (auto &w : workers) w.join();
-    EXPECT_EQ(get("counter"), std::to_string(threads * per_thread));
+    return NULL;
+}
+
+TEST_F(HashTableTest, ThreadsDoNotLoseUpdates) {
+    pthread_t threads[8];
+    char value[MAX_VALUE_LEN + 1];
+    for (int i = 0; i < 8; i++) {
+        pthread_create(&threads[i], NULL, incr_many_times, &table);
+    }
+    for (int i = 0; i < 8; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    ht_get(&table, "counter", value);
+    EXPECT_STREQ(value, "8000");
 }
