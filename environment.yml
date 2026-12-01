@@ -1,0 +1,12 @@
+# Conda environment for building and testing Mini-Redis.
+#   conda env create -f environment.yml
+#   conda activate mini-redis
+name: mini-redis
+channels:
+  - conda-forge
+dependencies:
+  - cmake>=3.16
+  - make
+  - c-compiler
+  - cxx-compiler
+  - gtest
