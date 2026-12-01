@@ -1,22 +1,13 @@
-/*
- * persistence.h
- * Saving the database to a binary file and loading it back (Module III).
- *
- * File layout:
- *     FileHeader              (tag "MREDIS1" + number of records)
- *     SavedEntry  x count     (one fixed-size struct per key)
- * Same idea as the fwrite/fread "Book" example in the Module III notes.
- */
+/* persistence.h - saving to a binary file and loading it back (Module III).
+   File = one FileHeader, then one SavedEntry per key, like the "Book" example. */
 #ifndef PERSISTENCE_H
 #define PERSISTENCE_H
 
 #include "hashtable.h"
 
-#define FILE_TAG "MREDIS1"
-
 typedef struct {
-    char tag[8];
-    int count;
+    char tag[8];                /* "MREDIS1", to recognise our files */
+    int count;                  /* number of SavedEntry after the header */
 } FileHeader;
 
 typedef struct {

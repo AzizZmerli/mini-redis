@@ -1,46 +1,16 @@
-/*
- * protocol.h
- * Reading requests and writing replies in RESP, the text format Redis uses.
- *
- * "SET name Aziz" is sent like this:
- *     *3\r\n            3 words
- *     $3\r\nSET\r\n     a word of 3 characters
- *     $4\r\nname\r\n
- *     $4\r\nAziz\r\n
- *
- * Replies start with one character that says their type:
- *     +OK          simple text      -ERR ...   error
- *     :42          number           $4 Aziz    text with its length
- *     $-1          nothing (nil)    *2 ...     a list
- */
+/* protocol.h - every command is one line of text ("SET name Aziz\n"),
+   and every reply is one line of text ("OK\n") */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
-#include "config.h"
+/* Reads one line (without '\n'). Returns its length, -1 if the other side
+   closed, or LINE_SIZE if the line was too long (the rest is skipped). */
+int read_line(int sock, char *line, int size);
 
-typedef struct {
-    int argc;
-    char argv[MAX_ARGS][MAX_VALUE_LEN + 1];
-} Request;
+/* Sends text + '\n'. Returns 0 if ok, -1 on error. */
+int send_line(int sock, const char *text);
 
-typedef struct {
-    char data[REPLY_SIZE];
-    int length;
-} Reply;
-
-/*
- * Tries to read one request from buf.
- * Returns the number of bytes used, 0 if the request is not complete yet
- * (wait for more data), or -1 if it is invalid (*error explains why).
- */
-int parse_request(const char *buf, int len, Request *request, const char **error);
-
-void reply_init(Reply *reply);
-void reply_simple(Reply *reply, const char *text);
-void reply_error(Reply *reply, const char *text);
-void reply_integer(Reply *reply, long long number);
-void reply_bulk(Reply *reply, const char *text);
-void reply_null(Reply *reply);
-void reply_array(Reply *reply, int count);
+/* Splits a line into words (changes line). Returns the number of words. */
+int split_words(char *line, char *words[], int max_words);
 
 #endif
